@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yt-pod-rss</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: -apple-system, "Segoe UI", sans-serif; max-width: 880px; margin: 24px auto; padding: 0 16px; color: #241d33; background: #faf9fc; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin-top: 32px; }
+  .card { background: #fff; border: 1px solid #e3ddf0; border-radius: 10px; padding: 16px 18px; margin: 14px 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .muted { color: #7a7390; font-size: .88rem; }
+  code { background: #f0ecfa; padding: 2px 6px; border-radius: 4px; font-size: .9em; word-break: break-all; }
+  button, .btn { background: #6d4aff; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer; font-size: .95rem; text-decoration: none; display: inline-block; }
+  button.secondary, .btn.secondary { background: #ece6fb; color: #4b35a8; }
+  button.danger { background: #fdecec; color: #b3261e; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  input, textarea { width: 100%; padding: 8px 10px; border: 1px solid #ccc5e0; border-radius: 8px; margin: 4px 0 12px; font-size: .95rem; box-sizing: border-box; }
+  textarea { min-height: 70px; }
+  label { font-weight: 600; font-size: .9rem; }
+  ul.feeds { list-style: none; padding: 0; }
+  ul.feeds li { padding: 10px 0; border-bottom: 1px solid #eee9f7; }
+  details summary { cursor: pointer; font-weight: 600; }
+  #log { background: #17131f; color: #d8d2ea; font-family: Consolas, monospace; font-size: .82rem; padding: 12px; border-radius: 8px; max-height: 260px; overflow-y: auto; white-space: pre-wrap; }
+  .badge { font-size: .78rem; padding: 2px 10px; border-radius: 999px; background: #ece6fb; color: #4b35a8; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>🎙️ yt-pod-rss</h1>
+<p class="muted">Turn YouTube channels &amp; playlists into podcast feeds. Serve over Tailscale for anywhere access.</p>
+
+<div class="card row">
+  <div>
+    <strong id="gen-status">{{ "Generating…" if status.running else "Idle" }}</strong>
+    {% if status.last %}
+      <span class="muted">Last run: {{ status.last.status }} at {{ status.last.ended_at or status.last.started_at }} (feed: {{ status.last.feed or "all" }})</span>
+    {% endif %}
+  </div>
+  <button id="run-all">Run all feeds</button>
+</div>
+
+<div id="progress" class="card" style="display:none">
+  <details open><summary>Live output</summary><div id="log">…</div></details>
+</div>
+
+<h2>Your feeds</h2>
+{% if feeds %}
+<ul class="feeds">
+{% for f in feeds %}
+  <li>
+    <div class="row">
+      <div>
+        <strong>{{ f.name }}</strong>
+        {% if f.description %}<span class="muted">— {{ f.description }}</span>{% endif %}
+        {% if f.title %}<span class="badge">{{ f.title }}</span>{% endif %}
+        <div class="muted">
+          {{ (f.channel_url or '') }}{% for c in f.get('channels', []) %} {{ c }}{% endfor %}{% for p in f.get('playlists', []) %} ♫ {{ p }}{% endfor %}
+          · {{ f.num_videos or 20 }} videos/source
+        </div>
+      </div>
+      <div>
+        <button class="secondary" onclick="runFeed('{{ f.name }}')">Run</button>
+        {% set xf = feed_files.get(f.name + '.xml') %}
+        {% if xf %}
+          <a class="btn secondary" href="/{{ f.name }}.xml">{{ f.name }}.xml</a>
+          <span class="muted">{{ xf.mtime }} · {{ (xf.size / 1024) | round(1) }} KB</span>
+        {% else %}
+          <span class="muted">not generated yet</span>
+        {% endif %}
+        <form method="post" action="/feeds/delete" onsubmit="return confirm('Delete feed {{ f.name }}? (Audio files are kept.)')" style="display:inline">
+          <input type="hidden" name="name" value="{{ f.name }}">
+          <button class="danger" type="submit">Delete</button>
+        </form>
+      </div>
+    </div>
+  </li>
+{% endfor %}
+</ul>
+{% else %}
+<div class="card"><p>No feeds yet. Add your first one below — you can mix multiple channels and playlists into a single feed.</p></div>
+{% endif %}
+
+<h2>Add a feed</h2>
+<form class="card" method="post" action="/feeds/add">
+  <div class="grid">
+    <div>
+      <label for="name">Feed name (used in URL, e.g. <code>tech-news</code>)</label>
+      <input id="name" name="name" required pattern="[A-Za-z0-9_\-]+" placeholder="tech-news">
+    </div>
+    <div>
+      <label for="num_videos">Videos per source</label>
+      <input id="num_videos" name="num_videos" type="number" min="1" max="100" value="20">
+    </div>
+  </div>
+  <label for="channels">YouTube channel URLs (one per line — combined into this feed)</label>
+  <textarea id="channels" name="channels" placeholder="https://www.youtube.com/@SomeChannel"></textarea>
+  <label for="playlists">Playlist URLs (one per line)</label>
+  <textarea id="playlists" name="playlists" placeholder="https://www.youtube.com/playlist?list=PL..."></textarea>
+  <div class="grid">
+    <div>
+      <label for="description">Feed description (optional)</label>
+      <input id="description" name="description" placeholder="My combined tech podcast">
+    </div>
+    <div>
+      <label for="artwork">Artwork URL (optional)</label>
+      <input id="artwork" name="artwork" placeholder="https://…/cover.jpg">
+    </div>
+  </div>
+  <button type="submit">Add feed</button>
+</form>
+
+<h2>Setup: podcatcher + Tailscale</h2>
+<div class="card muted" style="font-size:.92rem">
+  <ol style="margin:8px 0 0; padding-left:20px; line-height:1.7">
+    <li>Run <code>tailscale status</code> to get this machine's tailnet name (e.g. <code>your-laptop.tailXXXX.ts.net</code>).</li>
+    <li>In the Tailscale admin console (DNS tab), enable MagicDNS and HTTPS certificates.</li>
+    <li>Expose the app: <code>tailscale serve --bg 8000</code></li>
+    <li>Set the <code>SITE_URL</code> env var to <code>https://your-laptop.tailXXXX.ts.net</code> before generating feeds — audio links in the XML are built from it.</li>
+    <li>In Pocket Casts: add podcast → paste <code>https://your-laptop.tailXXXX.ts.net/&lt;feed-name&gt;.xml</code>.</li>
+  </ol>
+</div>
+
+<script>
+let timer = null;
+function esc(s){ const d=document.createElement('div'); d.textContent=s||''; return d.innerHTML; }
+async function poll(){
+  const r = await fetch('/status');
+  const jobs = await r.json();
+  const running = jobs.length && jobs[0].status === 'running';
+  document.getElementById('run-all').disabled = running;
+  document.getElementById('gen-status').textContent = running ? 'Generating…' : 'Idle';
+  const prog = document.getElementById('progress');
+  if (running){
+    prog.style.display = '';
+    const d = await (await fetch('/status/' + jobs[0].id)).json();
+    const logEl = document.getElementById('log');
+    if (d.log !== undefined) { logEl.textContent = d.log; logEl.scrollTop = logEl.scrollHeight; }
+    timer = setTimeout(poll, 1500);
+  } else if (timer){
+    clearTimeout(timer); timer = null;
+    setTimeout(() => location.reload(), 1200);
+  }
+}
+async function runFeed(name){
+  const resp = await fetch('/run', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'feed=' + encodeURIComponent(name)});
+  if (resp.ok){ document.getElementById('progress').style.display=''; setTimeout(poll, 300); }
+  else alert('Generation already running');
+}
+document.getElementById('run-all').addEventListener('click', () => runFeed(''));
+poll();
+</script>
+</body>
+</html>

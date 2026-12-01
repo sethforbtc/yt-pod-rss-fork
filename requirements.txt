@@ -1,2 +1,6 @@
-yt-dlp>=2024.12.0
-pyyaml>=6.0
+flask
+pyyaml
+yt-dlp
+
+# Web UI
+flask

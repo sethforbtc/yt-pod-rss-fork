@@ -7,12 +7,19 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
+ITUNES_NS = "http://www.itunes.com/podcast-1.0.dtd"
 
 ET.register_namespace("atom", "http://www.w3.org/2005/Atom")
 ET.register_namespace("itunes", ITUNES_NS)
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+
+# YouTube channel references inside video descriptions
+YT_LINK_RE = re.compile(
+    r"https?://(?:www\.|m\.)?youtube\.com/(@[^/\s\"'<>()]+|(?:channel|c|user)/[A-Za-z0-9_\-]+)",
+    re.IGNORECASE,
+)
+HANDLE_RE = re.compile(r"(?<![\w@.])@([A-Za-z0-9][A-Za-z0-9_.\-]{2,30})")
 
 
 def itunes(tag):
@@ -20,11 +27,12 @@ def itunes(tag):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Generate an RSS 2.0 podcast feed from a YouTube channel.")
-    parser.add_argument("url", nargs="?", help="YouTube channel URL")
+    parser = argparse.ArgumentParser(description="Generate an RSS 2.0 podcast feed from YouTube channels/playlists.")
+    parser.add_argument("url", nargs="?", help="YouTube channel or playlist URL")
     parser.add_argument("-o", "--output", default=None, help="Output RSS file (default: {name}.xml)")
-    parser.add_argument("-n", "--num-videos", type=int, default=20, help="Number of recent videos (default: 20)")
+    parser.add_argument("-n", "--num-videos", type=int, default=20, help="Number of recent videos per source (default: 20)")
     parser.add_argument("-c", "--config", default="config.yml", help="Config file (default: config.yml)")
+    parser.add_argument("--feed", default=None, help="Process only this feed name from the config")
     parser.add_argument("--test", action="store_true", help="Use sample test data instead of YouTube")
     return parser.parse_args()
 
@@ -105,31 +113,35 @@ def download_audio(video_id, media_dir, feed_name, player_client=None):
     return info, rel_path, mime, size
 
 
-def process_channel(name, channel_url, num_videos, player_client=None):
+def collect_videos(name, media_dir, source_url, num_videos, player_client=None, include_shorts=False):
+    """Fetch up to num_videos entries from one channel or playlist URL and download their audio.
+
+    Returns (source_title, videos).
+    """
     import yt_dlp
 
-    channel_url = channel_url.rstrip("/")
-    if not channel_url.endswith("/videos"):
-        channel_url += "/videos"
+    url = source_url.strip().rstrip("/")
+    is_playlist = "list=" in url
+    if is_playlist:
+        fetch_url = url
+    else:
+        fetch_url = url if url.endswith("/videos") else url + "/videos"
 
     with yt_dlp.YoutubeDL({**base_opts(player_client), "extract_flat": "in_playlist"}) as ydl:
-        info = ydl.extract_info(channel_url, download=False)
+        info = ydl.extract_info(fetch_url, download=False)
 
-    channel_title = info.get("channel", info.get("title", ""))
-    entries = info.get("entries", [])
+    channel_title = info.get("channel") or info.get("playlist_title") or info.get("title") or ""
+    entries = info.get("entries") or []
     if not entries:
-        print(f"  No videos found for {name}.", file=sys.stderr)
-        return []
-
-    media_dir = os.path.join(os.path.dirname(__file__), "media", name)
-    os.makedirs(media_dir, exist_ok=True)
+        print(f"  No videos found at {source_url}.", file=sys.stderr)
+        return channel_title, []
 
     videos = []
     candidates = 0
     for entry in entries:
         if len(videos) >= num_videos:
             break
-        if _is_short(entry):
+        if not include_shorts and _is_short(entry):
             continue
 
         candidates += 1
@@ -154,8 +166,65 @@ def process_channel(name, channel_url, num_videos, player_client=None):
         })
 
     if candidates and not videos:
-        raise RuntimeError(f"Could not download any videos for {name}")
+        raise RuntimeError(f"Could not download any videos from {source_url}")
 
+    return channel_title, videos
+
+
+def process_feed(name, feed_cfg, num_videos, player_client=None):
+    """Process one feed, which may combine multiple channels and playlists into a single feed.
+
+    Accepted source keys (all optional, can be combined):
+      channel_url: single channel (legacy config format)
+      channels:    list of channel URLs
+      playlists:   list of playlist URLs
+      include_shorts: if true, keep videos <= 60s (default false)
+    """
+    media_dir = os.path.join(os.path.dirname(__file__), "media", name)
+    os.makedirs(media_dir, exist_ok=True)
+
+    sources = []
+    if feed_cfg.get("channel_url"):
+        sources.append(feed_cfg["channel_url"])
+    sources.extend(feed_cfg.get("channels") or [])
+    sources.extend(feed_cfg.get("playlists") or [])
+    if not sources:
+        print(f"Feed {name} has no sources defined.", file=sys.stderr)
+        return [], []
+
+    include_shorts = bool(feed_cfg.get("include_shorts", False))
+    client = player_client or feed_cfg.get("player_client") or None
+
+    all_videos = []
+    seen_ids = set()
+    source_titles = []
+    for src in sources:
+        src = (src or "").strip()
+        if not src:
+            continue
+        kind = "playlist" if "list=" in src else "channel"
+        print(f"  Source ({kind}): {src}", file=sys.stderr)
+        try:
+            title, vids = collect_videos(name, media_dir, src, num_videos, client, include_shorts)
+        except Exception as e:
+            print(f"  Error processing source {src}: {e}", file=sys.stderr)
+            continue
+        if title and title not in source_titles:
+            source_titles.append(title)
+        for v in vids:
+            if v["video_id"] in seen_ids:
+                continue
+            seen_ids.add(v["video_id"])
+            all_videos.append(v)
+
+    # Newest first across all sources
+    all_videos.sort(key=lambda v: str(v.get("published") or ""), reverse=True)
+    return all_videos, source_titles
+
+
+# Kept for backwards compatibility
+def process_channel(name, channel_url, num_videos, player_client=None):
+    videos, _ = process_feed(name, {"channel_url": channel_url}, num_videos, player_client)
     return videos
 
 
@@ -171,7 +240,7 @@ def generate_sample_videos(feed_name="sample"):
     return [
         {
             "title": "Understanding Quantum Computing",
-            "description": "A deep dive into the world of quantum computing.",
+            "description": "A deep dive into the world of quantum computing. Feat. @AdaLovelaceLab https://www.youtube.com/@AdaLovelaceLab",
             "published": "20260315",
             "url": "https://www.youtube.com/watch?v=sample1",
             "video_id": "sample1",
@@ -239,6 +308,38 @@ def parse_pub_date(published):
     return str(published)
 
 
+def format_date_prefix(published):
+    """Return the publish date as YYYY-MM-DD for use in episode titles, or ''."""
+    p = str(published or "")
+    if len(p) == 8 and p.isdigit():
+        return f"{p[:4]}-{p[4:6]}-{p[6:8]}"
+    return ""
+
+
+def referenced_channels(description):
+    """Extract YouTube channel references (links and bare @handles) from a description."""
+    if not description:
+        return []
+    refs = []
+    seen = set()
+
+    def add(ref):
+        key = ref.lower()
+        if key not in seen:
+            seen.add(key)
+            refs.append(ref)
+
+    for m in YT_LINK_RE.finditer(description):
+        add(f"https://www.youtube.com/{m.group(1)}")
+
+    # Bare @handles: search with links removed so URL handles aren't counted twice
+    linkless = YT_LINK_RE.sub(" ", description)
+    for m in HANDLE_RE.finditer(linkless):
+        add(f"https://www.youtube.com/@{m.group(1)}")
+
+    return refs
+
+
 def resolve_url(path_or_url, site_url):
     if not path_or_url:
         return ""
@@ -301,7 +402,14 @@ def generate_rss(videos, channel_url, name, meta=None):
 
     for v in videos:
         item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = v["title"]
+
+        # Publish date goes in the episode title: "[YYYY-MM-DD] Original Title"
+        title_text = v["title"]
+        date_prefix = format_date_prefix(v.get("published"))
+        if date_prefix:
+            title_text = f"[{date_prefix}] {title_text}"
+        ET.SubElement(item, "title").text = title_text
+
         ET.SubElement(item, "link").text = v["url"]
         ET.SubElement(item, "guid", isPermaLink="true").text = v["url"]
 
@@ -309,8 +417,13 @@ def generate_rss(videos, channel_url, name, meta=None):
         if pub_date:
             ET.SubElement(item, "pubDate").text = pub_date
 
-        if v.get("description"):
-            ET.SubElement(item, "description").text = v["description"]
+        # Episode description = source description + referenced YouTube channels
+        desc = v.get("description") or ""
+        refs = referenced_channels(desc)
+        if refs:
+            desc = desc.rstrip() + "\n\nChannels referenced:\n" + "\n".join(f"- {r}" for r in refs)
+        if desc:
+            ET.SubElement(item, "description").text = desc
 
         ET.SubElement(item, itunes("explicit")).text = "true" if meta.get("explicit") else "false"
 
@@ -349,8 +462,7 @@ def main():
         feed_name = "feed"
         output = args.output or f"{feed_name}.xml"
         validate_name(feed_name)
-        client = None
-        videos = process_channel(feed_name, args.url, args.num_videos, client)
+        videos, _ = process_feed(feed_name, {"channel_url": args.url}, args.num_videos)
         write_feed(videos, args.url, feed_name, output, meta={})
         return
 
@@ -360,23 +472,29 @@ def main():
         sys.exit(1)
 
     feeds = config.get("feeds", [])
+    if args.feed:
+        feeds = [f for f in feeds if f.get("name") == args.feed]
+        if not feeds:
+            print(f"Feed {args.feed!r} not found in {args.config}", file=sys.stderr)
+            sys.exit(1)
     if not feeds:
         print("No feeds defined in config.yml", file=sys.stderr)
         sys.exit(1)
 
     for feed in feeds:
-        name = feed.get("name", "").strip()
-        url = feed.get("channel_url", "").strip()
-        if not name or not url:
-            print("Skipping feed with missing name or channel_url", file=sys.stderr)
+        name = (feed.get("name") or "").strip()
+        url = (feed.get("channel_url") or "").strip()
+        if not name or (not url and not feed.get("channels") and not feed.get("playlists")):
+            print("Skipping feed with missing name or sources", file=sys.stderr)
             continue
         validate_name(name)
-        client = feed.get("player_client") or None
         num = feed.get("num_videos") or args.num_videos
         output = args.output or f"{name}.xml"
         print(f"Processing feed: {name}", file=sys.stderr)
-        videos = process_channel(name, url, num, player_client=client)
-        write_feed(videos, url, name, output, meta=feed)
+        videos, source_titles = process_feed(name, feed, num)
+        if source_titles and not feed.get("title"):
+            feed["title"] = ", ".join(source_titles)
+        write_feed(videos, url or (feed.get("channels") or [""])[0], name, output, meta=feed)
 
 
 if __name__ == "__main__":
