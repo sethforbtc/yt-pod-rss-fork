@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 import argparse
-#!/usr/bin/env python3
-import argparse
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from glob import glob
 
 
 ITUNES_NS = "http://www.itunes.com/podcast-1.0.dtd"
@@ -18,21 +18,117 @@ ET.register_namespace("itunes", ITUNES_NS)
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
+# Cached absolute path to deno.exe / deno once resolved.
+_DENO_PATH = None
+
+
+def _deno_candidates():
+    """Return likely Deno install locations (dirs and full executable paths)."""
+    home = os.path.expanduser("~")
+    localappdata = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    program_files_x86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    deno_install = os.environ.get("DENO_INSTALL")
+    yt_dlp_deno = os.environ.get("YT_DLP_DENO")
+
+    paths = []
+    if yt_dlp_deno:
+        paths.append(yt_dlp_deno)
+    if deno_install:
+        paths.append(deno_install)
+        paths.append(os.path.join(deno_install, "bin"))
+
+    paths.extend([
+        os.path.join(home, ".deno", "bin"),
+        os.path.join(localappdata, "deno", "bin"),
+        os.path.join(program_files, "Deno"),
+        os.path.join(program_files_x86, "Deno"),
+        os.path.join(home, "scoop", "apps", "deno", "current"),
+        os.path.join(home, "scoop", "shims"),
+        os.path.join(localappdata, "Microsoft", "WinGet", "Links"),
+    ])
+
+    # Winget package dir name can vary; scan for DenoLand.Deno_* / deno.exe.
+    winget_root = os.path.join(localappdata, "Microsoft", "WinGet", "Packages")
+    if os.path.isdir(winget_root):
+        try:
+            for name in os.listdir(winget_root):
+                if name.lower().startswith("denoland.deno"):
+                    paths.append(os.path.join(winget_root, name))
+        except OSError:
+            pass
+
+    return paths
+
+
+def _resolve_deno_executable():
+    """Find a Deno executable. Prefer PATH, then common install locations / env overrides."""
+    global _DENO_PATH
+    if _DENO_PATH:
+        return _DENO_PATH
+
+    which = shutil.which("deno")
+    if which and os.path.isfile(which):
+        _DENO_PATH = os.path.abspath(which)
+        return _DENO_PATH
+
+    exe_name = "deno.exe" if os.name == "nt" else "deno"
+    for candidate in _deno_candidates():
+        if not candidate:
+            continue
+        if os.path.isfile(candidate) and os.path.basename(candidate).lower() in ("deno", "deno.exe"):
+            _DENO_PATH = os.path.abspath(candidate)
+            return _DENO_PATH
+        exe = os.path.join(candidate, exe_name)
+        if os.path.isfile(exe):
+            _DENO_PATH = os.path.abspath(exe)
+            return _DENO_PATH
+
+    return None
+
 
 def _ensure_deno_on_path():
-    """yt-dlp's JS challenge solver (EJS) needs Deno on PATH. If it's missing,
-    look in the standard install locations and prepend it."""
-    if shutil.which("deno"):
-        return
-    candidates = [
-        os.path.expanduser(r"~\.deno\bin"),
-        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\DenoLand.Deno_Microsoft.Winget.Source_8wekyb3d8bbwe"),
-    ]
-    for d in candidates:
-        exe = os.path.join(d, "deno.exe" if os.name == "nt" else "deno")
-        if os.path.isfile(exe):
-            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-            return
+    """yt-dlp's JS challenge solver (EJS) needs Deno. Put it on PATH and return its path."""
+    deno = _resolve_deno_executable()
+    if not deno:
+        return None
+    deno_dir = os.path.dirname(deno)
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    if deno_dir not in path_parts:
+        os.environ["PATH"] = deno_dir + os.pathsep + os.environ.get("PATH", "")
+    return deno
+
+
+def _check_deno_ready():
+    """Resolve Deno and print a clear diagnostic if missing. Returns path or None."""
+    deno = _ensure_deno_on_path()
+    if deno:
+        try:
+            out = subprocess.run(
+                [deno, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            version_line = (out.stdout or out.stderr or "").strip().splitlines()[:1]
+            ver = version_line[0] if version_line else "unknown"
+            print(f"Using Deno for yt-dlp EJS: {deno} ({ver})", file=sys.stderr)
+        except Exception as e:
+            print(f"Found Deno at {deno} but could not run it: {e}", file=sys.stderr)
+        return deno
+
+    print(
+        "ERROR: Deno was not found on PATH or in common install locations.\n"
+        "yt-dlp needs Deno (>= 2.3.0) to solve YouTube JS challenges (EJS).\n"
+        "Install: https://docs.deno.com/runtime/getting_started/installation/\n"
+        "Windows (PowerShell): irm https://deno.land/install.ps1 | iex\n"
+        "Then restart the app from a terminal where `deno --version` works,\n"
+        "or set YT_DLP_DENO to the full path of deno.exe.\n"
+        "See https://github.com/yt-dlp/yt-dlp/wiki/EJS",
+        file=sys.stderr,
+    )
+    return None
 
 
 _ensure_deno_on_path()
@@ -102,7 +198,18 @@ def resolve_cookies():
 
 
 def base_opts(player_client=None):
-    opts = {"quiet": True, "remote_components": ["ejs:github"]}
+    """Build YoutubeDL options including EJS / Deno wiring."""
+    deno = _ensure_deno_on_path()
+    opts = {
+        "quiet": True,
+        "no_warnings": False,
+        # Prefer the bundled yt-dlp-ejs package (from yt-dlp[default]); also allow
+        # GitHub downloads as a fallback when the package is missing/outdated.
+        "remote_components": ["ejs:github"],
+        # Deno is the default runtime; pass an explicit path when we found one
+        # outside PATH (common when the Flask UI is started from a GUI/shortcut).
+        "js_runtimes": {"deno": {"path": deno} if deno else {}},
+    }
     if player_client:
         opts["extractor_args"] = {"youtube": {"player_client": [player_client]}}
     cookie_file = resolve_cookies()
@@ -126,7 +233,6 @@ def download_audio(video_id, media_dir, feed_name, player_client=None):
     ext = info.get("ext", "m4a")
     filepath = os.path.join(media_dir, f"{video_id}.{ext}")
     if not os.path.exists(filepath):
-        from glob import glob
         matches = glob(os.path.join(media_dir, f"{video_id}.*"))
         filepath = matches[0] if matches else filepath
 
@@ -480,6 +586,10 @@ def main():
         channel_url = "https://youtube.com/@test"
         write_feed(videos, channel_url, feed_name, output)
         return
+
+    # Live YouTube extraction needs Deno + EJS challenge scripts.
+    if not _check_deno_ready():
+        sys.exit(2)
 
     if args.url:
         feed_name = "feed"

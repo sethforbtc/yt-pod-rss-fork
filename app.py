@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
 """Web UI for yt-pod-rss: manage feeds, run generation, serve feed.xml and media."""
 import json
 import os
@@ -7,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 
@@ -16,6 +14,13 @@ from flask import Flask, jsonify, redirect, render_template, request, send_from_
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
+
+# Ensure Deno is visible to generate_feed.py subprocesses (yt-dlp EJS).
+try:
+    from generate_feed import _ensure_deno_on_path
+    _ensure_deno_on_path()
+except Exception:
+    pass
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.yml")
 MEDIA_DIR = os.path.join(BASE_DIR, "media")

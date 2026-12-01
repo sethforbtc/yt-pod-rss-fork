@@ -60,13 +60,20 @@ You have two options:
 
 ## Running locally
 
+YouTube downloads require **Deno ≥ 2.3.0** so yt-dlp can solve JS challenges (EJS). See the [yt-dlp EJS wiki](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+
 ```bash
-# Install dependencies
+# Install Python deps (yt-dlp[default] includes the yt-dlp-ejs challenge scripts)
 pip install -r requirements.txt
 
-# Install Deno (required by yt-dlp for JS challenge solving)
+# Install Deno (required)
+# macOS/Linux:
 curl -fsSL https://deno.land/install.sh | sh
 export PATH="$HOME/.deno/bin:$PATH"
+
+# Windows (PowerShell):
+#   irm https://deno.land/install.ps1 | iex
+# Then open a NEW terminal and confirm: deno --version
 
 # Generate the feed (uses channel_url from config.yml)
 python generate_feed.py
@@ -79,6 +86,17 @@ python generate_feed.py --test
 
 # Custom number of videos
 python generate_feed.py -n 10
+
+# Web UI (Generate button runs the same script)
+python app.py
+```
+
+If Deno is installed but not on PATH for the app process (common when launching from a GUI shortcut), set:
+
+```bash
+# Full path to the deno binary
+export YT_DLP_DENO="/path/to/deno"          # Unix
+setx YT_DLP_DENO "C:\Users\YOU\.deno\bin\deno.exe"   # Windows (then restart the app)
 ```
 
 If you get bot-blocked, place a `cookies.txt` file in the repo root or set the `YT_COOKIES` environment variable.

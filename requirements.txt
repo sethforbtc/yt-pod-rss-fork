@@ -1,6 +1,3 @@
 flask
 pyyaml
-yt-dlp
-
-# Web UI
-flask
+yt-dlp[default]
