@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 """Web UI for yt-pod-rss: manage feeds, run generation, serve feed.xml and media."""
 import json
 import os
@@ -44,6 +45,14 @@ def _load_jobs():
             try:
                 with open(os.path.join(LOGS_DIR, fn), "r", encoding="utf-8") as f:
                     job = json.load(f)
+                # Jobs from a previous server lifetime are zombies: their
+                # subprocess died with the server. Mark them so they can't
+                # block new runs.
+                if job.get("status") == "running":
+                    job["status"] = "failed"
+                    job["ended_at"] = _now()
+                    job["log"] = (job.get("log") or "") + "\nInterrupted: server restarted or job was canceled."
+                    _save_job(job)
                 _jobs[job["id"]] = job
             except Exception:
                 pass
@@ -51,17 +60,15 @@ def _load_jobs():
 
 def get_status():
     with _jobs_lock:
-        if _jobs:
-            running = [j for j in _jobs.values() if j["status"] == "running"]
-            last_finished = sorted(
-                (j for j in _jobs.values() if j["status"] != "running"),
-                key=lambda j: j.get("ended_at") or "",
-            )
-            return {
-                "running": bool(running),
-                "last": (last_finished[-1] if last_finished else None),
-            }
-    return {"running": False, "last": None}
+        all_jobs = list(_jobs.values())
+    running = [j for j in all_jobs if j["status"] == "running"]
+    finished = [j for j in all_jobs if j["status"] != "running"]
+    last_finished = sorted(finished, key=lambda j: j.get("ended_at") or j.get("started_at") or "")
+    return {
+        "running": bool(running),
+        "running_job": running[0] if running else None,
+        "last": (last_finished[-1] if last_finished else None),
+    }
 
 
 # ------------------------- config helpers -------------------------
@@ -243,20 +250,27 @@ def job_detail(job_id):
 @app.route("/cancel", methods=["POST"])
 def cancel():
     job_id = request.form.get("job_id")
+    if not job_id:
+        with _jobs_lock:
+            running = [j for j in _jobs.values() if j["status"] == "running"]
+            job_id = running[0]["id"] if running else None
     with _jobs_lock:
         job = _jobs.get(job_id)
-        pid = job.get("pid") if job else None
-    if job and job.get("status") == "running":
+    if not job:
+        return redirect(url_for("index"))
+    pid = job.get("pid")
+    if job.get("status") == "running":
         try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
-            else:
-                os.kill(pid, 9)
+            if os.name == "nt" and pid:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            elif pid:
+                import signal
+                os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
         job["status"] = "failed"
         job["ended_at"] = _now()
-        job["log"] += "\nCanceled by user."
+        job["log"] = (job.get("log") or "") + "\nCanceled by user."
         _save_job(job)
     return redirect(url_for("index"))
 

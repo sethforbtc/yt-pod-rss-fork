@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 import argparse
+#!/usr/bin/env python3
+import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+
 
 ITUNES_NS = "http://www.itunes.com/podcast-1.0.dtd"
 
@@ -13,6 +17,25 @@ ET.register_namespace("atom", "http://www.w3.org/2005/Atom")
 ET.register_namespace("itunes", ITUNES_NS)
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+
+
+def _ensure_deno_on_path():
+    """yt-dlp's JS challenge solver (EJS) needs Deno on PATH. If it's missing,
+    look in the standard install locations and prepend it."""
+    if shutil.which("deno"):
+        return
+    candidates = [
+        os.path.expanduser(r"~\.deno\bin"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\DenoLand.Deno_Microsoft.Winget.Source_8wekyb3d8bbwe"),
+    ]
+    for d in candidates:
+        exe = os.path.join(d, "deno.exe" if os.name == "nt" else "deno")
+        if os.path.isfile(exe):
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            return
+
+
+_ensure_deno_on_path()
 
 # YouTube channel references inside video descriptions
 YT_LINK_RE = re.compile(

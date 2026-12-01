@@ -39,7 +39,13 @@
       <span class="muted">Last run: {{ status.last.status }} at {{ status.last.ended_at or status.last.started_at }} (feed: {{ status.last.feed or "all" }})</span>
     {% endif %}
   </div>
-  <button id="run-all">Run all feeds</button>
+  <div>
+    <button id="run-all">Run all feeds</button>
+    {% if status.running %}
+      <form method="post" action="/cancel" style="display:inline">
+        <button class="danger" type="submit">Cancel</button>
+      </form>
+    {% endif %}  </div>
 </div>
 
 <div id="progress" class="card" style="display:none">

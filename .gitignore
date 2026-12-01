@@ -1,6 +1,11 @@
 __pycache__/
 *.pyc
-feed.xml
 cookies.txt
 .cookies_tmp.txt
 media/
+.ui_state/
+*.xml
+_check_*
+_probe_*
+_find_*
+_commit*
