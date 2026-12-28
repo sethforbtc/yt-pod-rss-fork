@@ -8,7 +8,7 @@ on:
       num_videos:
         description: "Number of videos per feed"
         required: false
-        default: "20"
+        default: "8"
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
         env:
           SITE_URL: ${{ steps.pages.outputs.base_url }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
-        run: python generate_feed.py -n "${{ inputs.num_videos || '20' }}"
+        run: python generate_feed.py -n "${{ inputs.num_videos || '8' }}"
 
       - name: Prepare Pages output
         run: |
