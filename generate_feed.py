@@ -18,6 +18,14 @@ ET.register_namespace("itunes", ITUNES_NS)
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
+# GitHub Pages published sites may be no larger than 1 GB. Keep 100 MB headroom.
+PAGES_SITE_LIMIT_BYTES = 1_000_000_000
+DEFAULT_PAGES_BUDGET_BYTES = 900_000_000
+
+# Prefer YouTube itag 139 (~48 kbps HE-AAC m4a). Speech stays listenable and
+# each episode is far smaller than bestaudio (~128 kbps m4a).
+AUDIO_FORMAT = "139/worstaudio[ext=m4a]/bestaudio[abr<=64]/worstaudio/bestaudio"
+
 
 def _ensure_deno_on_path():
     """yt-dlp's JS challenge solver (EJS) needs Deno on PATH. If it's missing,
@@ -116,7 +124,7 @@ def download_audio(video_id, media_dir, feed_name, player_client=None):
 
     download_opts = {
         **base_opts(player_client),
-        "format": "bestaudio[ext=m4a]/bestaudio",
+        "format": AUDIO_FORMAT,
         "outtmpl": os.path.join(media_dir, "%(id)s.%(ext)s"),
         "nooverwrites": True,
     }
@@ -136,9 +144,61 @@ def download_audio(video_id, media_dir, feed_name, player_client=None):
     return info, rel_path, mime, size
 
 
-def collect_videos(name, media_dir, source_url, num_videos, player_client=None, include_shorts=False):
+def pages_size_budget():
+    """Byte budget for published audio + XML + artwork. 0 disables trimming."""
+    raw = os.environ.get("PAGES_SIZE_BUDGET")
+    if raw is None:
+        return DEFAULT_PAGES_BUDGET_BYTES
+    raw = raw.strip().lower()
+    if raw in ("", "0", "off", "none", "false"):
+        return 0
+    return int(raw)
+
+
+def dir_size(path):
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return total
+
+
+def local_audio_path(video):
+    rel = video.get("audio_url") or ""
+    if not rel:
+        return ""
+    return os.path.join(os.path.dirname(__file__), rel)
+
+
+def delete_video_audio(video):
+    path = local_audio_path(video)
+    if path and os.path.isfile(path):
+        os.remove(path)
+
+
+def prune_feed_media(feed_name, keep_ids):
+    media_dir = os.path.join(os.path.dirname(__file__), "media", feed_name)
+    if not os.path.isdir(media_dir):
+        return
+    for fn in os.listdir(media_dir):
+        vid = os.path.splitext(fn)[0]
+        if vid not in keep_ids:
+            fp = os.path.join(media_dir, fn)
+            if os.path.isfile(fp):
+                os.remove(fp)
+
+
+def collect_videos(name, media_dir, source_url, num_videos, player_client=None, include_shorts=False, size_budget=0):
     """Fetch up to num_videos entries from one channel or playlist URL and download their audio.
 
+    Channel listings are newest first. When size_budget is set, stop downloading
+    older videos once the downloaded audio already fills the budget.
     Returns (source_title, videos).
     """
     import yt_dlp
@@ -161,6 +221,8 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
 
     videos = []
     candidates = 0
+    audio_bytes = 0
+    is_playlist = "list=" in url
     for entry in entries:
         if len(videos) >= num_videos:
             break
@@ -187,6 +249,16 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
             "length": size,
             "channel_title": channel_title,
         })
+        audio_bytes += size
+        # Channel /videos pages are newest first. Once audio alone fills the
+        # budget, older downloads cannot be published.
+        if size_budget and not is_playlist and audio_bytes >= size_budget:
+            print(
+                f"  Size budget: stopping downloads after {len(videos)} episodes "
+                f"({audio_bytes} audio bytes).",
+                file=sys.stderr,
+            )
+            break
 
     if candidates and not videos:
         raise RuntimeError(f"Could not download any videos from {source_url}")
@@ -194,7 +266,7 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
     return channel_title, videos
 
 
-def process_feed(name, feed_cfg, num_videos, player_client=None):
+def process_feed(name, feed_cfg, num_videos, player_client=None, size_budget=0):
     """Process one feed, which may combine multiple channels and playlists into a single feed.
 
     Accepted source keys (all optional, can be combined):
@@ -228,7 +300,9 @@ def process_feed(name, feed_cfg, num_videos, player_client=None):
         kind = "playlist" if "list=" in src else "channel"
         print(f"  Source ({kind}): {src}", file=sys.stderr)
         try:
-            title, vids = collect_videos(name, media_dir, src, num_videos, client, include_shorts)
+            title, vids = collect_videos(
+                name, media_dir, src, num_videos, client, include_shorts, size_budget
+            )
         except Exception as e:
             print(f"  Error processing source {src}: {e}", file=sys.stderr)
             continue
@@ -247,7 +321,9 @@ def process_feed(name, feed_cfg, num_videos, player_client=None):
 
 # Kept for backwards compatibility
 def process_channel(name, channel_url, num_videos, player_client=None):
-    videos, _ = process_feed(name, {"channel_url": channel_url}, num_videos, player_client)
+    videos, _ = process_feed(
+        name, {"channel_url": channel_url}, num_videos, player_client, pages_size_budget()
+    )
     return videos
 
 
@@ -468,6 +544,55 @@ def write_feed(videos, channel_url, name, output_path, meta=None):
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(rss_xml)
     print(f"  Written {output_path} with {len(videos)} items.", file=sys.stderr)
+    return rss_xml
+
+
+def trim_to_size_budget(videos, channel_url, name, output_path, meta, size_budget):
+    """Keep newest episodes whose audio + XML + artwork fit in size_budget.
+
+    Uses measured downloaded file sizes. Drops older items and deletes their
+    audio files so they are not copied into the published site.
+    """
+    if not size_budget:
+        write_feed(videos, channel_url, name, output_path, meta)
+        prune_feed_media(name, {v.get("video_id") for v in videos})
+        return videos
+
+    artwork_bytes = dir_size(os.path.join(os.path.dirname(__file__), "artwork"))
+    kept = list(videos)
+    dropped = 0
+    while kept:
+        rss_xml = generate_rss(kept, channel_url, name, meta)
+        xml_bytes = len(rss_xml.encode("utf-8"))
+        audio_bytes = sum(int(v.get("length") or 0) for v in kept)
+        total = audio_bytes + xml_bytes + artwork_bytes
+        if total <= size_budget or len(kept) == 1:
+            if total > size_budget:
+                print(
+                    f"  Size budget: newest episode alone is {total} bytes, "
+                    f"over budget {size_budget}.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  Size budget: keeping {len(kept)} newest episodes, "
+                    f"{total} bytes of audio+XML+artwork (budget {size_budget}, "
+                    f"Pages limit {PAGES_SITE_LIMIT_BYTES}). Dropped {dropped}.",
+                    file=sys.stderr,
+                )
+            break
+        oldest = kept.pop()
+        dropped += 1
+        print(
+            f"  Size budget: dropping older episode {oldest.get('video_id')} "
+            f"({oldest.get('length')} bytes).",
+            file=sys.stderr,
+        )
+        delete_video_audio(oldest)
+
+    prune_feed_media(name, {v.get("video_id") for v in kept})
+    write_feed(kept, channel_url, name, output_path, meta)
+    return kept
 
 
 def main():
@@ -485,8 +610,11 @@ def main():
         feed_name = "feed"
         output = args.output or f"{feed_name}.xml"
         validate_name(feed_name)
-        videos, _ = process_feed(feed_name, {"channel_url": args.url}, args.num_videos)
-        write_feed(videos, args.url, feed_name, output, meta={})
+        budget = pages_size_budget()
+        videos, _ = process_feed(
+            feed_name, {"channel_url": args.url}, args.num_videos, size_budget=budget
+        )
+        trim_to_size_budget(videos, args.url, feed_name, output, {}, budget)
         return
 
     config = load_config(args.config)
@@ -514,10 +642,13 @@ def main():
         num = feed.get("num_videos") or args.num_videos
         output = args.output or f"{name}.xml"
         print(f"Processing feed: {name}", file=sys.stderr)
-        videos, source_titles = process_feed(name, feed, num)
+        budget = pages_size_budget()
+        videos, source_titles = process_feed(name, feed, num, size_budget=budget)
         if source_titles and not feed.get("title"):
             feed["title"] = ", ".join(source_titles)
-        write_feed(videos, url or (feed.get("channels") or [""])[0], name, output, meta=feed)
+        trim_to_size_budget(
+            videos, url or (feed.get("channels") or [""])[0], name, output, feed, budget
+        )
 
 
 if __name__ == "__main__":
