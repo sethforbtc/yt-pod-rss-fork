@@ -57,6 +57,7 @@ You have two options:
 - The workflow runs automatically every day at 06:00 UTC
 - You can also trigger it manually: Actions → Generate RSS Feed → Run workflow
 - After the first run, add the RSS feed URL to your podcast app
+- If `YT_COOKIES` is invalid, YouTube returns a bot-check, or a feed downloads 0 episodes, **Generate RSS Feed** exits non-zero and does not deploy. The last successful GitHub Pages feed stays published until a run with fresh cookies succeeds.
 
 ## Running locally
 

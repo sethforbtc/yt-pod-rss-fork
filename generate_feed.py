@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-#!/usr/bin/env python3
-import argparse
 import json
 import os
 import re
@@ -25,6 +23,74 @@ DEFAULT_PAGES_BUDGET_BYTES = 900_000_000
 # Prefer YouTube itag 139 (~48 kbps HE-AAC m4a). Speech stays listenable and
 # each episode is far smaller than bestaudio (~128 kbps m4a).
 AUDIO_FORMAT = "139/worstaudio[ext=m4a]/bestaudio[abr<=64]/worstaudio/bestaudio"
+
+# Session-level YouTube failures. A successful download run leaves these unset.
+_YT_SESSION = {
+    "cookies_invalid": False,
+    "bot_check": False,
+    "rate_limited": False,
+}
+
+
+class SessionBlockedError(RuntimeError):
+    """YouTube rejected this session; further downloads will not succeed."""
+
+
+def reset_youtube_session_state():
+    _YT_SESSION["cookies_invalid"] = False
+    _YT_SESSION["bot_check"] = False
+    _YT_SESSION["rate_limited"] = False
+
+
+def note_youtube_message(msg):
+    """Record cookie, bot-check, and rate-limit signals from yt-dlp output."""
+    text = str(msg or "")
+    lower = text.lower()
+    if "no longer valid" in lower and "cookie" in lower:
+        _YT_SESSION["cookies_invalid"] = True
+    if "not a bot" in lower or ("sign in to confirm" in lower and "bot" in lower):
+        _YT_SESSION["bot_check"] = True
+    if "rate-limited" in lower or "rate limited" in lower:
+        _YT_SESSION["rate_limited"] = True
+
+
+def session_blocked_reason():
+    if _YT_SESSION["cookies_invalid"]:
+        return "YouTube account cookies are no longer valid"
+    if _YT_SESSION["bot_check"]:
+        return "YouTube returned a bot-check"
+    if _YT_SESSION["rate_limited"]:
+        return "YouTube rate-limited this session"
+    return None
+
+
+def raise_if_session_blocked():
+    reason = session_blocked_reason()
+    if reason:
+        raise SessionBlockedError(reason)
+
+
+class YoutubeSessionLogger:
+    """Forward yt-dlp warnings/errors and watch for session-blocking messages."""
+
+    def debug(self, msg, *args, **kwargs):
+        note_youtube_message(msg)
+
+    def info(self, msg, *args, **kwargs):
+        note_youtube_message(msg)
+
+    def warning(self, msg, *args, **kwargs):
+        note_youtube_message(msg)
+        if msg:
+            print(msg, file=sys.stderr)
+
+    def error(self, msg, *args, **kwargs):
+        note_youtube_message(msg)
+        if msg:
+            print(msg, file=sys.stderr)
+
+
+_YTDLP_LOGGER = YoutubeSessionLogger()
 
 
 def _ensure_deno_on_path():
@@ -110,7 +176,11 @@ def resolve_cookies():
 
 
 def base_opts(player_client=None):
-    opts = {"quiet": True, "remote_components": ["ejs:github"]}
+    opts = {
+        "quiet": True,
+        "remote_components": ["ejs:github"],
+        "logger": _YTDLP_LOGGER,
+    }
     if player_client:
         opts["extractor_args"] = {"youtube": {"player_client": [player_client]}}
     cookie_file = resolve_cookies()
@@ -199,6 +269,8 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
 
     Channel listings are newest first. When size_budget is set, stop downloading
     older videos once the downloaded audio already fills the budget.
+    Stops after num_videos download candidates, including failed ones, so a
+    blocked session cannot walk the whole channel listing.
     Returns (source_title, videos).
     """
     import yt_dlp
@@ -210,8 +282,17 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
     else:
         fetch_url = url if url.endswith("/videos") else url + "/videos"
 
-    with yt_dlp.YoutubeDL({**base_opts(player_client), "extract_flat": "in_playlist"}) as ydl:
-        info = ydl.extract_info(fetch_url, download=False)
+    try:
+        with yt_dlp.YoutubeDL({**base_opts(player_client), "extract_flat": "in_playlist"}) as ydl:
+            info = ydl.extract_info(fetch_url, download=False)
+    except SessionBlockedError:
+        raise
+    except Exception as e:
+        note_youtube_message(e)
+        raise_if_session_blocked()
+        raise
+
+    raise_if_session_blocked()
 
     channel_title = info.get("channel") or info.get("playlist_title") or info.get("title") or ""
     entries = info.get("entries") or []
@@ -224,8 +305,11 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
     audio_bytes = 0
     is_playlist = "list=" in url
     for entry in entries:
-        if len(videos) >= num_videos:
+        # Cap attempts at num_videos, not just successful downloads. Failed
+        # downloads used to leave len(videos) unchanged and crawl the listing.
+        if candidates >= num_videos or len(videos) >= num_videos:
             break
+        raise_if_session_blocked()
         if not include_shorts and _is_short(entry):
             continue
 
@@ -234,9 +318,15 @@ def collect_videos(name, media_dir, source_url, num_videos, player_client=None, 
         print(f"  Downloading {vid}...", file=sys.stderr)
         try:
             vinfo, rel_path, mime, size = download_audio(vid, media_dir, name, player_client)
+        except SessionBlockedError:
+            raise
         except Exception as e:
+            note_youtube_message(e)
             print(f"  Error downloading {vid}: {e}", file=sys.stderr)
+            raise_if_session_blocked()
             continue
+
+        raise_if_session_blocked()
 
         videos.append({
             "title": vinfo.get("title", entry.get("title", "")),
@@ -303,8 +393,12 @@ def process_feed(name, feed_cfg, num_videos, player_client=None, size_budget=0):
             title, vids = collect_videos(
                 name, media_dir, src, num_videos, client, include_shorts, size_budget
             )
+        except SessionBlockedError:
+            raise
         except Exception as e:
+            note_youtube_message(e)
             print(f"  Error processing source {src}: {e}", file=sys.stderr)
+            raise_if_session_blocked()
             continue
         if title and title not in source_titles:
             source_titles.append(title)
@@ -595,8 +689,26 @@ def trim_to_size_budget(videos, channel_url, name, output_path, meta, size_budge
     return kept
 
 
+def refuse_empty_or_blocked_feed(name, videos):
+    """Fail closed so an empty or session-blocked run cannot publish."""
+    reason = session_blocked_reason()
+    if reason:
+        print(
+            f"Feed generation failed: {reason}. Refusing to write or publish.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not videos:
+        print(
+            f"Feed {name} has 0 downloaded items; refusing to write or publish an empty feed.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def main():
     args = parse_args()
+    reset_youtube_session_state()
 
     if args.test:
         feed_name = args.url or "test"
@@ -606,49 +718,58 @@ def main():
         write_feed(videos, channel_url, feed_name, output)
         return
 
-    if args.url:
-        feed_name = "feed"
-        output = args.output or f"{feed_name}.xml"
-        validate_name(feed_name)
-        budget = pages_size_budget()
-        videos, _ = process_feed(
-            feed_name, {"channel_url": args.url}, args.num_videos, size_budget=budget
-        )
-        trim_to_size_budget(videos, args.url, feed_name, output, {}, budget)
-        return
+    try:
+        if args.url:
+            feed_name = "feed"
+            output = args.output or f"{feed_name}.xml"
+            validate_name(feed_name)
+            budget = pages_size_budget()
+            videos, _ = process_feed(
+                feed_name, {"channel_url": args.url}, args.num_videos, size_budget=budget
+            )
+            refuse_empty_or_blocked_feed(feed_name, videos)
+            trim_to_size_budget(videos, args.url, feed_name, output, {}, budget)
+            return
 
-    config = load_config(args.config)
-    if not config:
-        print(f"No config file found at {args.config}", file=sys.stderr)
-        sys.exit(1)
-
-    feeds = config.get("feeds", [])
-    if args.feed:
-        feeds = [f for f in feeds if f.get("name") == args.feed]
-        if not feeds:
-            print(f"Feed {args.feed!r} not found in {args.config}", file=sys.stderr)
+        config = load_config(args.config)
+        if not config:
+            print(f"No config file found at {args.config}", file=sys.stderr)
             sys.exit(1)
-    if not feeds:
-        print("No feeds defined in config.yml", file=sys.stderr)
-        sys.exit(1)
 
-    for feed in feeds:
-        name = (feed.get("name") or "").strip()
-        url = (feed.get("channel_url") or "").strip()
-        if not name or (not url and not feed.get("channels") and not feed.get("playlists")):
-            print("Skipping feed with missing name or sources", file=sys.stderr)
-            continue
-        validate_name(name)
-        num = feed.get("num_videos") or args.num_videos
-        output = args.output or f"{name}.xml"
-        print(f"Processing feed: {name}", file=sys.stderr)
-        budget = pages_size_budget()
-        videos, source_titles = process_feed(name, feed, num, size_budget=budget)
-        if source_titles and not feed.get("title"):
-            feed["title"] = ", ".join(source_titles)
-        trim_to_size_budget(
-            videos, url or (feed.get("channels") or [""])[0], name, output, feed, budget
+        feeds = config.get("feeds", [])
+        if args.feed:
+            feeds = [f for f in feeds if f.get("name") == args.feed]
+            if not feeds:
+                print(f"Feed {args.feed!r} not found in {args.config}", file=sys.stderr)
+                sys.exit(1)
+        if not feeds:
+            print("No feeds defined in config.yml", file=sys.stderr)
+            sys.exit(1)
+
+        for feed in feeds:
+            name = (feed.get("name") or "").strip()
+            url = (feed.get("channel_url") or "").strip()
+            if not name or (not url and not feed.get("channels") and not feed.get("playlists")):
+                print("Skipping feed with missing name or sources", file=sys.stderr)
+                continue
+            validate_name(name)
+            num = feed.get("num_videos") or args.num_videos
+            output = args.output or f"{name}.xml"
+            print(f"Processing feed: {name}", file=sys.stderr)
+            budget = pages_size_budget()
+            videos, source_titles = process_feed(name, feed, num, size_budget=budget)
+            refuse_empty_or_blocked_feed(name, videos)
+            if source_titles and not feed.get("title"):
+                feed["title"] = ", ".join(source_titles)
+            trim_to_size_budget(
+                videos, url or (feed.get("channels") or [""])[0], name, output, feed, budget
+            )
+    except SessionBlockedError as e:
+        print(
+            f"Feed generation failed: {e}. Refusing to write or publish.",
+            file=sys.stderr,
         )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
