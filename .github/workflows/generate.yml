@@ -49,6 +49,24 @@ jobs:
           PAGES_SIZE_BUDGET: "900000000"
         run: python generate_feed.py -n "${{ inputs.num_videos || '100' }}"
 
+      - name: Refuse empty RSS
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(*.xml)
+          if (( ${#files[@]} == 0 )); then
+            echo "No RSS files generated; refusing to deploy so the last published feed stays up."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            items=$(grep -c '<item>' "$f" || true)
+            if (( items == 0 )); then
+              echo "$f contains 0 items; refusing to deploy so the last published feed stays up."
+              exit 1
+            fi
+            echo "$f contains $items items."
+          done
+
       - name: Prepare Pages output
         run: |
           mkdir -p _site
